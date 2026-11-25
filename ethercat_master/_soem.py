@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+import platform
 import sys
 import threading
 import warnings
@@ -99,10 +100,19 @@ def _add_npcap_dll_dir():
             os.add_dll_directory(npcap)
 
 
+def _lib_names():
+    if sys.platform == "win32":
+        return ["ecm.dll", "libecm.dll"]
+    if sys.platform == "darwin":
+        return ["libecm.dylib"]
+    # Wheels ship libecm-linux-<machine>.so; a bare libecm.so comes from
+    # local CMake builds (editable installs, sdists).
+    return [f"libecm-linux-{platform.machine()}.so", "libecm.so"]
+
+
 def _load_library():
     _add_npcap_dll_dir()
-    names = {"win32": ["ecm.dll", "libecm.dll"], "darwin": ["libecm.dylib"]}.get(
-        sys.platform, ["libecm.so"])
+    names = _lib_names()
     here = os.path.dirname(os.path.abspath(__file__))
     candidates = [os.environ.get("ETHERCAT_MASTER_ECM_LIB")]
     candidates += [os.path.join(here, n) for n in names]

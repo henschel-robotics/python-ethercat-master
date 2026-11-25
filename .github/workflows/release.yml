@@ -22,7 +22,8 @@ env:
   LLVM_MINGW_DIR: "llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64"
 
 jobs:
-  # Compiles libecm.so (host gcc) and libecm.dll (llvm-mingw cross-compile).
+  # Compiles libecm.so for x86_64 (host gcc) and aarch64 (gcc-aarch64-linux-gnu
+  # cross-compile), plus libecm.dll (llvm-mingw cross-compile).
   natives:
     runs-on: ubuntu-latest
     steps:
@@ -39,11 +40,18 @@ jobs:
           curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/${LLVM_MINGW_DIR}.tar.xz" | sudo tar -xJ -C /opt
           echo "/opt/${LLVM_MINGW_DIR}/bin" >> "$GITHUB_PATH"
 
-      - name: Build libecm.so (Linux)
+      - name: Build libecm.so (Linux x86_64)
         run: |
           cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-linux --target ecm
-          cp build-linux/libecm.so ethercat_master/
+          cp build-linux/libecm.so ethercat_master/libecm-linux-x86_64.so
+
+      - name: Build libecm.so (Linux aarch64 cross-compile)
+        run: |
+          sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+          cmake -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=ci/aarch64-toolchain.cmake
+          cmake --build build-arm64 --target ecm
+          cp build-arm64/libecm.so ethercat_master/libecm-linux-aarch64.so
 
       - name: Build libecm.dll (Windows cross-compile)
         run: |
@@ -55,7 +63,8 @@ jobs:
         with:
           name: natives
           path: |
-            ethercat_master/libecm.so
+            ethercat_master/libecm-linux-x86_64.so
+            ethercat_master/libecm-linux-aarch64.so
             ethercat_master/libecm.dll
           retention-days: 7
 
@@ -90,8 +99,9 @@ jobs:
 
       - run: ruff check ethercat_master tests benchmarks
 
-  # One universal wheel: it ships libecm.so + libecm.dll and _soem picks the
-  # right one per platform. The sdist includes csrc/ + third_party/SOEM.
+  # One universal wheel: it ships libecm-linux-{x86_64,aarch64}.so + libecm.dll
+  # and _soem picks the right one per platform.machine(). The sdist includes
+  # csrc/ + third_party/SOEM.
   package:
     runs-on: ubuntu-latest
     needs: [natives, test]
