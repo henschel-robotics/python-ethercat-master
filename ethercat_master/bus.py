@@ -361,6 +361,20 @@ def _wait_deadline_low_cpu(deadline):
         sleep(remaining)
 
 
+def _next_deadline(t_next, cycle_s, now):
+    """Advance an absolute cycle deadline, dropping cycles that were missed.
+
+    Normally returns ``t_next + cycle_s`` so the loop keeps a drift-free
+    period.  If the loop stalled for more than a full cycle (GC pause,
+    blocking SDO, scheduler hiccup) it restarts from *now* instead of
+    firing the missed cycles back-to-back as a burst of frames.
+    """
+    t_next += cycle_s
+    if now - t_next > cycle_s:
+        return now
+    return t_next
+
+
 def _make_wait_deadline(policy):
     """Return the wait function for *policy*.
 
@@ -932,9 +946,24 @@ class EtherCATBus:
         adapter = self._resolve_adapter(self.adapter)
         print(f"[BUS] Connecting to: {adapter.name}")
 
-        self._open_master(adapter.name)
-        print(f"[BUS] Found {len(self.master.slaves)} EtherCAT slave(s)")
-        self._bring_up(start_threads=True)
+        try:
+            self._open_master(adapter.name)
+            print(f"[BUS] Found {len(self.master.slaves)} EtherCAT slave(s)")
+            self._bring_up(start_threads=True)
+        except BaseException:
+            # Release the adapter (pcap handle, SOEM mutexes); otherwise a
+            # retried open() leaks one native master per failed attempt.
+            self._close_master_quietly()
+            raise
+
+    def _close_master_quietly(self):
+        master, self.master = self.master, None
+        if master is None:
+            return
+        try:
+            master.close()
+        except Exception:  # noqa: BLE001, S110
+            pass
 
     # ------------------------------------------------------------------
     # Bring-up steps (shared by open() and _attempt_reconnect())
@@ -1235,8 +1264,31 @@ class EtherCATBus:
             return "Slave details:\n" + "\n".join(lines)
         return "No slave state info available."
 
+    # Minimum time the ProcessData thread keeps sending the zeroed outputs
+    # after safe_stop() before the slaves are taken out of OP.
+    _SAFE_STOP_FLUSH_S = 0.01
+    _INIT_TIMEOUT_US = 500_000
+
     def close(self):
-        """Stop all slaves and close the EtherCAT connection."""
+        """Zero all outputs, take the slaves to INIT and close the connection.
+
+        The order matters for a safe shutdown:
+
+        1. Stop the PDO Update and State Check threads, so no slave handle
+           writes its last setpoint back after ``safe_stop()`` and no
+           recovery re-requests OP.
+        2. ``safe_stop()`` every handle (zeroes the output image).
+        3. Let the ProcessData thread send the zeroed outputs for a few
+           cycles.
+        4. Request INIT, so the slaves switch their outputs to the safe
+           state instead of waiting for the SM watchdog to trip.
+        5. Stop the ProcessData thread and close the adapter.
+        """
+        self._join_thread(self._pdo_stop, self._pdo_thread)
+        self._pdo_thread = None
+        self._join_thread(self._check_stop, self._check_thread)
+        self._check_thread = None
+
         with self._lock:
             for handle in self._slaves:
                 try:
@@ -1244,8 +1296,16 @@ class EtherCATBus:
                 except Exception:
                     pass
 
-        if self.master:
-            self.master.in_op = False
+        master = self.master
+        if master is not None and master.in_op and not self._reconnecting.is_set():
+            pd_thread = self._pd_thread
+            if pd_thread is not None and pd_thread.is_alive():
+                time.sleep(max(3 * self.processdata_cycle_time, self._SAFE_STOP_FLUSH_S))
+            master.in_op = False
+            self._request_init(master)
+
+        if master is not None:
+            master.in_op = False
         self.settled.clear()
 
         self._stop_threads()
@@ -1309,8 +1369,12 @@ class EtherCATBus:
         return stats
 
     def reset_timing_stats(self):
-        """Reset collected timing statistics."""
-        self._timing_stats = self._empty_timing_stats()
+        """Reset collected timing statistics.
+
+        Resets in place: the cyclic loops hold a reference to this dict, so
+        replacing it would leave them writing into a detached copy.
+        """
+        self._timing_stats.update(self._empty_timing_stats())
 
     # ------------------------------------------------------------------
     # Internal: threads
@@ -1348,6 +1412,23 @@ class EtherCATBus:
         )
         self._check_thread.start()
         print("[BUS] State check thread started (300 ms cycle)")
+
+    def _request_init(self, master):
+        """Best-effort request of INIT for all slaves (used on close)."""
+        try:
+            master.state = pysoem.INIT_STATE
+            master.write_state()
+            if master.state_check(pysoem.INIT_STATE, self._INIT_TIMEOUT_US) != pysoem.INIT_STATE:
+                print("[BUS] WARNING: not all slaves reached INIT on close")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[BUS] WARNING: INIT request on close failed: {type(exc).__name__}: {exc}")
+
+    @staticmethod
+    def _join_thread(evt, thr, timeout=2.0):
+        if evt:
+            evt.set()
+        if thr and thr is not threading.current_thread():
+            thr.join(timeout=timeout)
 
     def _stop_threads(self):
         for evt in (self._pd_stop, self._pdo_stop, self._check_stop):
@@ -1416,7 +1497,7 @@ class EtherCATBus:
                 self._comm_error_count += 1
                 if timing:
                     stats["pd_errors"] += 1
-            t_next += cycle_s
+            t_next = _next_deadline(t_next, cycle_s, perf_counter())
             wait_deadline(t_next)
             if timing:
                 t_now = perf_counter()
@@ -1452,7 +1533,7 @@ class EtherCATBus:
                     handle.pdo_update(master, reconnecting)
                 except Exception:
                     pass
-            t_next += cycle_s
+            t_next = _next_deadline(t_next, cycle_s, perf_counter())
             wait_deadline(t_next)
             if timing:
                 t_now = perf_counter()

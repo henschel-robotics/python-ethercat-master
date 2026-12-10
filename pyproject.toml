@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "ethercat-master"
-version = "0.2.1"
+version = "0.2.2"
 description = "Generic EtherCAT master library built directly on SOEM 2.x — bus management, PDO mapping, slave discovery"
 readme = "README.md"
 license = "GPL-3.0-or-later"

@@ -20,3 +20,25 @@ def test_generic_slave_input_output():
     assert s.output == b""
     s.output = b"\xff"
     assert s.output == b"\xff"
+
+
+def test_generic_slave_safe_stop_drops_last_setpoint():
+    """After safe_stop a later pdo_update must not write the old setpoint back."""
+    import threading
+
+    class _Pys:
+        def __init__(self):
+            self.output = b"\x00\x00"
+            self.input = b""
+
+    pys = _Pys()
+    s = GenericSlave(0)
+    s.configure(pys)
+    s.seed_tx(pys)
+    s.output = b"\xff\xff"
+    s.pdo_update(None, threading.Event())
+    assert pys.output == b"\xff\xff"
+
+    s.safe_stop()
+    s.pdo_update(None, threading.Event())
+    assert pys.output == b"\x00\x00"

@@ -412,3 +412,112 @@ def test_save_net_config_preserves_realtime_fields(tmp_path):
     assert saved["network"]["processdata_cycle_ms"] == 0.25
     assert saved["network"]["timing_policy"] == "balanced"
     assert saved["network"]["high_priority"] is True
+
+
+# ---------------------------------------------------------------------------
+# Timing: in-place reset and overrun resync
+# ---------------------------------------------------------------------------
+
+def test_reset_timing_stats_keeps_dict_identity():
+    """The cyclic loops hold a reference to the stats dict; reset must not replace it."""
+    bus = EtherCATBus(timing_stats=True)
+    held_by_loop = bus._timing_stats
+    EtherCATBus._update_timing(held_by_loop, "pd", 0.001, 0.001)
+    bus.reset_timing_stats()
+    assert bus._timing_stats is held_by_loop
+    assert held_by_loop["pd_cycles"] == 0
+    EtherCATBus._update_timing(held_by_loop, "pd", 0.001, 0.001)
+    assert bus.get_timing_stats()["pd_cycles"] == 1
+
+
+def test_next_deadline_keeps_period_when_on_time():
+    from ethercat_master.bus import _next_deadline
+    assert _next_deadline(10.0, 0.001, 10.0005) == pytest.approx(10.001)
+
+
+def test_next_deadline_tolerates_up_to_one_cycle_late():
+    from ethercat_master.bus import _next_deadline
+    # One cycle behind: still catch up with a single immediate frame.
+    assert _next_deadline(10.0, 0.001, 10.0015) == pytest.approx(10.001)
+
+
+def test_next_deadline_resyncs_after_stall():
+    from ethercat_master.bus import _next_deadline
+    # 100 ms stall at 1 ms cycle: no burst of ~100 frames, restart from now.
+    assert _next_deadline(10.0, 0.001, 10.1) == pytest.approx(10.1)
+
+
+# ---------------------------------------------------------------------------
+# open(): release the adapter on failure
+# ---------------------------------------------------------------------------
+
+def _patch_open(monkeypatch, bus, master):
+    monkeypatch.setattr("ethercat_master.bus.os.name", "nt", raising=False)
+    monkeypatch.setattr(EtherCATBus, "_resolve_adapter",
+                        staticmethod(lambda _a: MagicMock(name="adapter")))
+    monkeypatch.setattr("ethercat_master.bus.pysoem.Master", lambda: master)
+
+
+def test_open_closes_master_when_no_slaves(monkeypatch):
+    bus = EtherCATBus()
+    master = MagicMock()
+    master.config_init.return_value = 0
+    _patch_open(monkeypatch, bus, master)
+    with pytest.raises(Exception, match="No EtherCAT slaves"):
+        bus.open()
+    master.close.assert_called_once()
+    assert bus.master is None
+
+
+def test_open_closes_master_when_bring_up_fails(monkeypatch):
+    bus = EtherCATBus()
+    master = _mock_master()
+    master.config_init.return_value = 1
+    _patch_open(monkeypatch, bus, master)
+    monkeypatch.setattr(bus, "_bring_up", MagicMock(side_effect=RuntimeError("SAFE-OP")))
+    with pytest.raises(RuntimeError):
+        bus.open()
+    master.close.assert_called_once()
+    assert bus.master is None
+
+
+# ---------------------------------------------------------------------------
+# close(): zeroed outputs reach the slaves, then INIT
+# ---------------------------------------------------------------------------
+
+def test_close_stops_pdo_thread_before_safe_stop_and_requests_init():
+    bus = EtherCATBus()
+    events = []
+
+    master = _mock_master()
+    master.in_op = True
+    master.write_state.side_effect = lambda: events.append(("write_state", master.state))
+    master.state_check.return_value = pysoem.INIT_STATE
+    master.close.side_effect = lambda: events.append("close")
+    bus.master = master
+
+    bus._pdo_stop = threading.Event()
+    bus._pdo_thread = threading.Thread(
+        target=lambda: (bus._pdo_stop.wait(), events.append("pdo_stopped")))
+    bus._pdo_thread.start()
+
+    handle = MagicMock()
+    handle.safe_stop.side_effect = lambda: events.append("safe_stop")
+    bus.register_slave(handle)
+
+    bus.close()
+
+    assert events == ["pdo_stopped", "safe_stop",
+                      ("write_state", pysoem.INIT_STATE), "close"]
+    assert bus.master is None
+
+
+def test_close_skips_init_while_reconnecting():
+    bus = EtherCATBus()
+    master = _mock_master()
+    master.in_op = True
+    bus.master = master
+    bus._reconnecting.set()
+    bus.close()
+    master.write_state.assert_not_called()
+    master.close.assert_called_once()

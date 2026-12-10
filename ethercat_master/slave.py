@@ -97,11 +97,16 @@ class GenericSlave:
     def pdo_update(self, master, reconnecting):
         """Internal callback — called automatically by EtherCATBus every
         cycle.  Reads and writes the _input and _output buffers."""
-        if reconnecting.is_set() or self._pysoem_slave is None:
+        pysoem_slave = self._pysoem_slave
+        if reconnecting.is_set() or pysoem_slave is None:
             return
-        self._input = self._pysoem_slave.input
-        if self._output and len(self._output) == len(self._pysoem_slave.output):
-            self._pysoem_slave.output = self._output
+        self._input = pysoem_slave.input
+        # seed_tx() runs after every (re)map and sized _zero_output to the
+        # slave's output image, so this avoids reading the image back just
+        # to learn its length.
+        out = self._output
+        if out and len(out) == len(self._zero_output):
+            pysoem_slave.output = out
         if self.on_cycle:
             self.on_cycle(self)
 
@@ -113,6 +118,9 @@ class GenericSlave:
             if len(self._zero_output) != out_len:
                 self._zero_output = bytes(out_len)
             self._pysoem_slave.output = self._zero_output
+            # Drop the last setpoint too, so a later pdo_update() (or a
+            # reconnect) cannot write it back to the slave.
+            self._output = self._zero_output
 
     def on_reconnect(self, master):
         """Called after the bus recovers from a connection loss.

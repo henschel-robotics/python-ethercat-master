@@ -233,7 +233,7 @@ class CoeObject:
             with self._slave._m._lock:
                 _ecm_od_desc(self._slave._h, self._item, ctypes.byref(dt), ctypes.byref(oc),
                              ctypes.byref(ms), name)
-                self._slave._m._drain_errors(self._slave)
+                self._slave._m._drain_errors()
             self._desc = (dt.value, oc.value, ms.value, name.value)
         return self._desc
 
@@ -244,7 +244,7 @@ class CoeObject:
             entries = []
             with self._slave._m._lock:
                 _ecm_od_entries(self._slave._h, self._item, ctypes.byref(n))
-                self._slave._m._drain_errors(self._slave)
+                self._slave._m._drain_errors()
                 for i in range(max(n.value, 0)):
                     dt, bl, acc = _I(), _I(), _I()
                     name = ctypes.create_string_buffer(_NAME_LEN)
@@ -352,6 +352,11 @@ class Master:
     def config_map(self):
         with self._lock:
             size = _ecm_config_map(self._h, 0)
+            # The process-data image is fixed from here on: cache each
+            # slave's pointers/sizes for the cyclic input/output accesses.
+            # Done before raising, because callers may tolerate map errors.
+            for slave in self._slaves:
+                slave._io = slave._read_io_layout()
             errors = self._drain_errors()
             if errors:
                 raise ConfigMapError([_exc_from(e) for e in errors])
@@ -406,14 +411,22 @@ class Master:
     def receive_processdata(self, timeout=2000, release_gil=None):
         return _ecm_receive(self._h, timeout)
 
-    def _drain_errors(self, slave_obj=None):
+    def _drain_errors(self):
+        """Pop SOEM's error list. Call with ``_lock`` held.
+
+        Emergencies go to the callbacks of the slave that sent them
+        (``err.slave``); all other entries are returned.
+        """
         errors, err = [], _Error()
         while _ecm_pop_error(self._h, ctypes.byref(err)):
-            if err.etype == _ERR_EMERGENCY and slave_obj is not None and slave_obj._emcy_callbacks:
-                emcy = Emergency(err.slave, err.error_code, err.error_reg, err.b1, err.w1, err.w2)
-                for cb in slave_obj._emcy_callbacks:
-                    cb(emcy)
-                continue
+            if err.etype == _ERR_EMERGENCY and 1 <= err.slave <= len(self._slaves):
+                callbacks = self._slaves[err.slave - 1]._emcy_callbacks
+                if callbacks:
+                    emcy = Emergency(err.slave, err.error_code, err.error_reg,
+                                     err.b1, err.w1, err.w2)
+                    for cb in callbacks:
+                        cb(emcy)
+                    continue
             errors.append(_Error.from_buffer_copy(err))
         return errors
 
@@ -426,6 +439,7 @@ class Slave:
         self._h = master._h
         self._pos = pos
         self._emcy_callbacks = []
+        self._io = None  # cached IOmap layout, set by Master.config_map()
 
     def _info(self):
         info = _SlaveInfo()
@@ -468,72 +482,89 @@ class Slave:
     def state(self, value):
         _ecm_set_state(self._h, self._pos, value)
 
+    def _read_io_layout(self):
+        """(in_ptr, in_len, out_ptr, out_len) of this slave in the IOmap.
+
+        Lengths are 0 when the pointer is NULL, so callers only need to test
+        the length.
+        """
+        info = self._info()
+        iptr = _ecm_inputs(self._h, self._pos)
+        optr = _ecm_outputs(self._h, self._pos)
+        in_n = (info.ibytes or (1 if info.ibits else 0)) if iptr else 0
+        out_n = (info.obytes or (1 if info.obits else 0)) if optr else 0
+        return iptr, in_n, optr, out_n
+
+    # Hot path: called every PDO cycle. After config_map() the layout is
+    # cached (Master.config_map sets _io), so a read is one string_at and a
+    # write one memmove; before that it is queried on every access.
     @property
     def input(self):
-        info = self._info()
-        ptr = _ecm_inputs(self._h, self._pos)
-        n = info.ibytes or (1 if info.ibits else 0)
-        return ctypes.string_at(ptr, n) if ptr and n else b""
+        iptr, in_n, _, _ = self._io or self._read_io_layout()
+        return ctypes.string_at(iptr, in_n) if in_n else b""
 
     @property
     def output(self):
-        info = self._info()
-        ptr = _ecm_outputs(self._h, self._pos)
-        n = info.obytes or (1 if info.obits else 0)
-        return ctypes.string_at(ptr, n) if ptr and n else b""
+        _, _, optr, out_n = self._io or self._read_io_layout()
+        return ctypes.string_at(optr, out_n) if out_n else b""
 
     @output.setter
     def output(self, data):
-        info = self._info()
-        ptr = _ecm_outputs(self._h, self._pos)
-        n = info.obytes or (1 if info.obits else 0)
-        if len(data) != n:
-            raise AttributeError(f"output length {len(data)} != {n}")
-        if ptr and n:
-            ctypes.memmove(ptr, bytes(data), n)
+        _, _, optr, out_n = self._io or self._read_io_layout()
+        if len(data) != out_n:
+            raise AttributeError(f"output length {len(data)} != {out_n}")
+        if out_n:
+            ctypes.memmove(optr, data if isinstance(data, bytes) else bytes(data), out_n)
 
     def add_emergency_callback(self, callback):
         self._emcy_callbacks.append(callback)
 
-    def _check(self, wkc):
+    def _mbx_call(self, fn, *args):
+        """Run a mailbox call and raise the error it produced, if any.
+
+        SOEM keeps one error list per context.  The call and the drain run
+        under the master lock, and stale entries are discarded first, so an
+        SDO abort is raised in the thread that caused it and never in a
+        concurrent caller or a later, successful call.
+        """
         with self._m._lock:
-            errors = self._m._drain_errors(self)
-        if errors:
-            _raise_from(errors[0])
+            self._m._drain_errors()
+            wkc = fn(self._h, self._pos, *args)
+            errors = self._m._drain_errors()
+        own = [e for e in errors if e.slave == self._pos]
+        if own:
+            _raise_from(own[0])
         if wkc <= 0:
+            if errors:
+                _raise_from(errors[0])
             raise WkcError(wkc)
+        return wkc
 
     def sdo_read(self, index, subindex, size=0, ca=False, release_gil=None):
         n = size or _SDO_DEFAULT_SIZE
         buf = (ctypes.c_uint8 * n)()
         sz = _I(n)
-        wkc = _ecm_sdo_read(self._h, self._pos, index, subindex, int(bool(ca)), buf,
-                            ctypes.byref(sz))
-        self._check(wkc)
+        self._mbx_call(_ecm_sdo_read, index, subindex, int(bool(ca)), buf, ctypes.byref(sz))
         return bytes(buf[:sz.value])
 
     def sdo_write(self, index, subindex, data, ca=False, release_gil=None):
         data = bytes(data)
-        wkc = _ecm_sdo_write(self._h, self._pos, index, subindex, int(bool(ca)), data, len(data))
-        self._check(wkc)
+        self._mbx_call(_ecm_sdo_write, index, subindex, int(bool(ca)), data, len(data))
 
     def foe_write(self, filename, password, data, timeout=200000, release_gil=None):
         if _ecm_foe_write is None:
             raise NotImplementedError("libecm without FoE support, rebuild the shim")
         data = bytes(data)
-        wkc = _ecm_foe_write(self._h, self._pos, filename.encode(), password & 0xFFFFFFFF,
-                             data, len(data), int(timeout))
-        self._check(wkc)
-        return wkc
+        return self._mbx_call(_ecm_foe_write, filename.encode(), password & 0xFFFFFFFF,
+                              data, len(data), int(timeout))
 
     def foe_read(self, filename, password, size, timeout=200000, release_gil=None):
         if _ecm_foe_read is None:
             raise NotImplementedError("libecm without FoE support, rebuild the shim")
         buf = (ctypes.c_uint8 * size)()
         sz = _I(size)
-        wkc = _ecm_foe_read(self._h, self._pos, filename.encode(), password & 0xFFFFFFFF,
-                            buf, ctypes.byref(sz), int(timeout))
-        self._check(wkc)
+        self._mbx_call(_ecm_foe_read, filename.encode(), password & 0xFFFFFFFF,
+                       buf, ctypes.byref(sz), int(timeout))
         return bytes(buf[:sz.value])
 
     @property
@@ -542,8 +573,9 @@ class Slave:
         if _ecm_od_list is None:
             raise NotImplementedError("libecm without SDO info support, rebuild the shim")
         with self._m._lock:
+            self._m._drain_errors()
             n = _ecm_od_list(self._h, self._pos)
-            errors = self._m._drain_errors(self)
+            errors = self._m._drain_errors()
             if n < 0:
                 if errors:
                     _raise_from(errors[0])
@@ -556,11 +588,16 @@ class Slave:
     def state_check(self, expected_state, timeout=2000):
         return _ecm_state_check(self._h, self._pos, expected_state, timeout)
 
+    # reconfig/recover may run mailbox (startup) traffic that pushes onto the
+    # shared error list; hold the master lock so they never interleave with
+    # an SDO call from another thread.
     def reconfig(self, timeout=500):
-        return _ecm_reconfig(self._h, self._pos, timeout)
+        with self._m._lock:
+            return _ecm_reconfig(self._h, self._pos, timeout)
 
     def recover(self, timeout=500):
-        return _ecm_recover(self._h, self._pos, timeout)
+        with self._m._lock:
+            return _ecm_recover(self._h, self._pos, timeout)
 
     def dc_sync(self, act, sync0_cycle_time, sync0_shift_time=0, sync1_cycle_time=None):
         if sync1_cycle_time is None:
