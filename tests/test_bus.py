@@ -521,3 +521,158 @@ def test_close_skips_init_while_reconnecting():
     bus.close()
     master.write_state.assert_not_called()
     master.close.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# ProcessData receive timeout
+# ---------------------------------------------------------------------------
+
+def test_default_processdata_timeout_is_previous_fixed_value():
+    assert EtherCATBus(processdata_cycle_ms=0.5).processdata_timeout_us == 10000
+
+
+def test_processdata_timeout_override():
+    bus = EtherCATBus(processdata_cycle_ms=0.5, processdata_timeout_us=300)
+    assert bus.processdata_timeout_us == 300
+
+
+def test_processdata_loop_uses_configured_timeout():
+    bus = EtherCATBus(processdata_cycle_ms=0.5, processdata_timeout_us=2500)
+    bus._pd_stop = threading.Event()
+    seen = []
+
+    master = MagicMock()
+    master.expected_wkc = 3
+    master.in_op = True
+
+    def receive(timeout, **_kw):
+        seen.append(timeout)
+        bus._pd_stop.set()
+        return 3
+
+    master.receive_processdata = receive
+    bus.master = master
+    bus._processdata_loop()
+    assert seen == [2500]
+
+
+# ---------------------------------------------------------------------------
+# Pipelined ProcessData (send now, receive next cycle)
+# ---------------------------------------------------------------------------
+
+def _recording_master(bus, calls, wkcs, stop_after_sends):
+    """Fake master that logs send/receive order and stops the loop."""
+    master = MagicMock()
+    master.expected_wkc = 3
+    master.in_op = True
+    wkcs = iter(wkcs)
+
+    def send(**_kw):
+        calls.append("send")
+        if calls.count("send") >= stop_after_sends:
+            bus._pd_stop.set()
+
+    def receive(_timeout, **_kw):
+        calls.append("recv")
+        return next(wkcs)
+
+    master.send_processdata = send
+    master.receive_processdata = receive
+    bus.master = master
+    return master
+
+
+def test_pipeline_disabled_by_default():
+    assert EtherCATBus().pipeline_processdata is False
+
+
+def test_sync_mode_receives_right_after_send():
+    bus = EtherCATBus(processdata_cycle_ms=0.1)
+    bus._pd_stop = threading.Event()
+    calls = []
+    master = _recording_master(bus, calls, [3, 3, 3], stop_after_sends=3)
+    # sync mode: stop is checked after the receive of the 3rd send
+    master.receive_processdata = lambda _t, **_kw: calls.append("recv") or 3
+    bus._processdata_loop()
+    assert calls == ["send", "recv"] * 3
+
+
+def test_pipeline_receives_previous_frame_before_next_send():
+    bus = EtherCATBus(processdata_cycle_ms=0.1, pipeline_processdata=True)
+    bus._pd_stop = threading.Event()
+    calls = []
+    _recording_master(bus, calls, [3, 3], stop_after_sends=3)
+    bus._processdata_loop()
+    # first cycle only sends; afterwards collect the previous frame, then send
+    assert calls == ["send", "recv", "send", "recv", "send"]
+    assert bus._comm_ok_count == 2
+    assert bus._comm_error_count == 0
+
+
+def test_pipeline_counts_wkc_mismatch_of_previous_frame():
+    bus = EtherCATBus(processdata_cycle_ms=0.1, pipeline_processdata=True)
+    bus._pd_stop = threading.Event()
+    calls = []
+    master = _recording_master(bus, calls, [3, 1], stop_after_sends=3)
+    bus._processdata_loop()
+    assert bus._comm_ok_count == 1
+    assert bus._comm_error_count == 1
+    assert bus._actual_wkc == 1
+    assert master.do_check_state is True
+
+
+def test_pipeline_receive_error_skips_send_and_restarts():
+    bus = EtherCATBus(processdata_cycle_ms=0.1, pipeline_processdata=True)
+    bus._pd_stop = threading.Event()
+    calls = []
+    master = _recording_master(bus, calls, [], stop_after_sends=3)
+
+    def receive(_timeout, **_kw):
+        calls.append("recv")
+        raise RuntimeError("socket")
+
+    master.receive_processdata = receive
+    bus._processdata_loop()
+    # failed receive: no send in that cycle, next cycle starts fresh with a send
+    assert calls == ["send", "recv", "send", "recv", "send"]
+    assert bus._comm_error_count == 2
+
+
+def test_pipeline_drops_pending_frame_on_reconnect():
+    bus = EtherCATBus(processdata_cycle_ms=0.1, pipeline_processdata=True)
+    bus._pd_stop = threading.Event()
+    calls = []
+    old = MagicMock()
+    old.expected_wkc = 3
+    old.in_op = True
+
+    def old_send(**_kw):
+        calls.append("old-send")
+        bus._reconnecting.set()  # reconnect starts after this frame went out
+
+    old.send_processdata = old_send
+    old.receive_processdata = lambda *_a, **_kw: calls.append("old-recv") or 3
+    bus.master = old
+
+    new = MagicMock()
+    new.expected_wkc = 3
+    new.in_op = True
+
+    def new_send(**_kw):
+        calls.append("new-send")
+        bus._pd_stop.set()
+
+    new.send_processdata = new_send
+    new.receive_processdata = lambda *_a, **_kw: calls.append("new-recv") or 3
+
+    def swap():
+        time.sleep(0.02)
+        bus.master = new
+        time.sleep(0.06)
+        bus._reconnecting.clear()
+
+    threading.Thread(target=swap, daemon=True).start()
+    bus._processdata_loop()
+    # the frame sent on the old master is never collected (neither on the
+    # old nor on the new master); the new master starts with a plain send
+    assert calls == ["old-send", "new-send"]

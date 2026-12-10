@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `EtherCATBus(pipeline_processdata=True)`: the ProcessData thread sends
+  the frame and collects it at the start of the next cycle instead of
+  waiting for it. SOEM busy-polls the adapter until the frame is back, so
+  in the default mode most of the thread's CPU time is spent spinning.
+  Inputs are one cycle older. Off by default.
+- `EtherCATBus(processdata_timeout_us=...)`: receive timeout of the
+  cyclic frame (default 10000, as before).
+
 ## 0.2.2
 
 ### Fixed

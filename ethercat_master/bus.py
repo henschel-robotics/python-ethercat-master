@@ -375,6 +375,12 @@ def _next_deadline(t_next, cycle_s, now):
     return t_next
 
 
+# Receive timeout for the cyclic frame. Measured on Windows/Npcap: frames
+# occasionally need more than 1 ms for the round trip, so a cycle-based
+# timeout produced spurious working-counter errors; keep the fixed default.
+_PD_TIMEOUT_DEFAULT_US = 10000
+
+
 def _make_wait_deadline(policy):
     """Return the wait function for *policy*.
 
@@ -489,6 +495,16 @@ class EtherCATBus:
         on_connection_lost / on_reconnected: Optional zero-argument
             callbacks invoked when a reconnect starts / succeeds. Exceptions
             raised by a hook are logged and ignored.
+        processdata_timeout_us: How long the ProcessData thread waits for
+            the cyclic frame to return (microseconds). A lost frame blocks
+            the thread for this long. Default: 10000.
+        pipeline_processdata: When ``True``, the ProcessData thread sends
+            the frame and collects it at the start of the *next* cycle
+            instead of waiting for it right away. SOEM busy-polls the
+            adapter until the frame is back, so the default mode spends
+            most of the thread's CPU time spinning; pipelined, the frame
+            has normally arrived and receiving is a single call. Inputs are
+            one cycle older. Default ``False`` (previous behaviour).
 
     After a (re)connect :attr:`settled` is set once every slave has run
     clean in OP for :attr:`settle_time_s`; use :meth:`wait_settled` to defer
@@ -502,7 +518,8 @@ class EtherCATBus:
                  op_attempts=1, op_timeout_s=5.0,
                  sdo_read_timeout_us=None, sdo_write_timeout_us=None,
                  config_map_error_filter=None, reconnect_lock=None,
-                 on_connection_lost=None, on_reconnected=None):
+                 on_connection_lost=None, on_reconnected=None,
+                 processdata_timeout_us=None, pipeline_processdata=False):
         if pdo_config_path:
             self.pdo_config = load_pdo_config(pdo_config_path)
             net = self._read_network_config(pdo_config_path)
@@ -536,6 +553,10 @@ class EtherCATBus:
         self.processdata_cycle_time = (processdata_cycle_ms / 1000.0
                                        if processdata_cycle_ms is not None
                                        else 0.001)
+        self.processdata_timeout_us = (
+            int(processdata_timeout_us) if processdata_timeout_us is not None
+            else _PD_TIMEOUT_DEFAULT_US)
+        self.pipeline_processdata = bool(pipeline_processdata)
 
         self.master = None
         self._slaves = []
@@ -1449,8 +1470,15 @@ class EtherCATBus:
 
         Uses release_gil when available so other Python threads can run
         while pysoem waits for the EtherCAT frame.
+
+        With ``pipeline_processdata`` each cycle first collects the frame
+        sent in the previous cycle, then sends the next one, so the thread
+        does not busy-wait for the round trip.
         """
         cycle_s = self.processdata_cycle_time
+        recv_timeout_us = self.processdata_timeout_us
+        pipeline = self.pipeline_processdata
+        pending = False  # pipelined: a frame was sent and not yet received
         timing = self._timing_stats_enabled
         stats = self._timing_stats
         update_timing = self._update_timing
@@ -1472,6 +1500,9 @@ class EtherCATBus:
             _set_current_thread_affinity(self.cpu_affinity)
         while not pd_stop.is_set():
             if reconnecting.is_set():
+                # The master is being replaced; a frame still outstanding on
+                # the old one is never collected.
+                pending = False
                 sleep(0.05)
                 t_next = perf_counter()
                 t_start = t_next
@@ -1482,17 +1513,26 @@ class EtherCATBus:
                 receive_processdata = master.receive_processdata
                 continue
             try:
-                send_processdata(**send_pd_kwargs)
-                actual_wkc = receive_processdata(10000, **recv_pd_kwargs)
-                self._actual_wkc = actual_wkc
-                if actual_wkc != master.expected_wkc:
-                    self._comm_error_count += 1
-                    if master.in_op:
-                        master.do_check_state = True
-                    if timing:
-                        stats["pd_errors"] += 1
+                if pipeline:
+                    actual_wkc = None
+                    if pending:
+                        pending = False
+                        actual_wkc = receive_processdata(recv_timeout_us, **recv_pd_kwargs)
+                    send_processdata(**send_pd_kwargs)
+                    pending = True
                 else:
-                    self._comm_ok_count += 1
+                    send_processdata(**send_pd_kwargs)
+                    actual_wkc = receive_processdata(recv_timeout_us, **recv_pd_kwargs)
+                if actual_wkc is not None:
+                    self._actual_wkc = actual_wkc
+                    if actual_wkc != master.expected_wkc:
+                        self._comm_error_count += 1
+                        if master.in_op:
+                            master.do_check_state = True
+                        if timing:
+                            stats["pd_errors"] += 1
+                    else:
+                        self._comm_ok_count += 1
             except Exception:
                 self._comm_error_count += 1
                 if timing:
